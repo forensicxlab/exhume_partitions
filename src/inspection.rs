@@ -157,7 +157,7 @@ pub struct GptTableInspection {
     pub entries: Vec<GptEntryInspection>,
 }
 
-/// GPT-only report. MBR/EBR discovery remains available via `Partitions::new`.
+/// GPT-only report. MBR/EBR discovery remains available via `Partitions::inspect`.
 /// Reports are observations; the API neither mutates the source nor repairs GPTs.
 #[derive(Debug, Clone, Serialize)]
 pub struct GptInspection {

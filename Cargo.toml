@@ -1,6 +1,6 @@
 [package]
 name = "exhume_partitions"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.92"
 description = "Extract GPT and (E/M)BR partitions from a Body of data."

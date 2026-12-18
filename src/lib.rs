@@ -37,31 +37,62 @@ pub struct Partitions {
 }
 
 impl Partitions {
-    pub fn new(body: &mut Body) -> Result<Partitions, Box<dyn Error>> {
-        let mbr_record = match discover_mbr_partitions(body) {
-            Ok(mbr) => Some(mbr),
-            Err(msg) => {
-                warn!("No MBR Found: {:?}", msg);
-                None
-            }
+    /// Fallible, bounded inspection for untrusted images. Rejects broken
+    /// protective GPTs and malformed EBR chains, validates byte extents, and
+    /// uses the source's actual logical sector size.
+    pub fn inspect(body: &mut Body) -> Result<Partitions, Box<dyn Error>> {
+        let sector_size = u64::from(body.get_sector_size());
+        let image_size = body.get_image_size();
+        if !(512..=65_536).contains(&sector_size) || image_size < sector_size {
+            return Err("Disk has no complete partition-table sector".into());
+        }
+        let gpt = if image_size >= sector_size.saturating_mul(2) {
+            discover_any_gpt(body).ok()
+        } else {
+            None
         };
-
-        let ebr_record = mbr_record
-            .as_ref()
-            .map(|mbr| discover_ebr_partitions(body, mbr));
-
-        let gpt_record = match discover_any_gpt(body) {
-            Ok(gpt) => Some(gpt),
-            Err(e) => {
-                warn!("No GPT Found: {:?}", e);
-                None
+        let mut mbr = discover_mbr_partitions(body).ok();
+        if gpt.is_none() && mbr.as_ref().is_some_and(|mbr| mbr.is_pmbr()) {
+            return Err("Protective MBR found without a validated GPT".into());
+        }
+        if gpt.is_none() && mbr.is_none() {
+            return Err("No validated MBR or GPT layout was found".into());
+        }
+        let mut ebr = Vec::new();
+        if let Some(mbr) = &mut mbr {
+            for entry in &mut mbr.partition_table {
+                entry.sector_size = usize::try_from(sector_size)?;
+                let offset = u64::from(entry.start_lba)
+                    .checked_mul(sector_size)
+                    .ok_or("MBR byte offset overflow")?;
+                entry.first_byte_addr = usize::try_from(offset)?;
+                if entry.partition_type == 0 {
+                    continue;
+                }
+                let size = u64::from(entry.size_sectors)
+                    .checked_mul(sector_size)
+                    .ok_or("MBR byte length overflow")?;
+                if offset.checked_add(size).ok_or("MBR extent overflow")? > image_size {
+                    return Err("MBR extent exceeds the logical source image".into());
+                }
+                if gpt.is_none() && matches!(entry.partition_type, 0x05 | 0x0f | 0x85) {
+                    ebr.extend(ebr::parse_ebr_checked(
+                        body,
+                        ebr::EbrBounds {
+                            extended_start_lba: u64::from(entry.start_lba),
+                            extended_length_sectors: u64::from(entry.size_sectors),
+                            sector_size,
+                            image_size_bytes: image_size,
+                            max_links: ebr::MAX_EBR_LINKS,
+                        },
+                    )?);
+                }
             }
-        };
-
+        }
         Ok(Partitions {
-            mbr: mbr_record,
-            ebr: ebr_record,
-            gpt: gpt_record,
+            mbr,
+            gpt,
+            ebr: (!ebr.is_empty()).then_some(ebr),
         })
     }
 
@@ -97,7 +128,7 @@ fn discover_any_gpt(body: &mut Body) -> Result<GPT, Box<dyn Error>> {
 /// Discover a CRC-validated GPT without parsing MBR extended-partition chains.
 ///
 /// Consumers that explicitly select a GPT extent should use this fallible,
-/// bounded path rather than [`Partitions::new`], which also inventories legacy
+/// bounded path rather than [`Partitions::inspect`], which also inventories
 /// MBR/EBR structures for its broader reporting API.
 pub fn discover_gpt(body: &mut Body) -> Result<GPT, Box<dyn Error>> {
     discover_any_gpt(body)
@@ -147,21 +178,6 @@ pub fn read_gpt_header_at(body: &mut Body, lba: u64) -> Result<GPTHeader, Box<dy
     let gpt = GPT::try_from_bytes(&hdr_bytes)?;
     validate_gpt_header(&gpt.header, &hdr_bytes, lba, sector_size, image_size_bytes)?;
     Ok(gpt.header)
-}
-
-fn discover_ebr_partitions(body: &mut Body, main_mbr: &mbr::MBR) -> Vec<MBR> {
-    let mut all_partitions: Vec<MBR> = Vec::new();
-    for p in &main_mbr.partition_table {
-        match p.partition_type {
-            0x05 | 0x0F | 0x85 => {
-                info!("Extended Boot Record (EBR) partition discovered.");
-                let extended_partitions = ebr::parse_ebr(body, p.start_lba, p.sector_size);
-                all_partitions.extend(extended_partitions);
-            }
-            _ => {}
-        }
-    }
-    all_partitions
 }
 
 /// Read the GPT (primary or backup) and all of its partition-table entries.
@@ -672,7 +688,7 @@ mod gpt_discovery_tests {
     #[test]
     fn discovers_crc_valid_gpt_through_body() {
         with_raw_body(&valid_primary_gpt_image(), |body| {
-            let partitions = Partitions::new(body).unwrap();
+            let partitions = Partitions::inspect(body).unwrap();
             let gpt = partitions.gpt.expect("valid GPT should be discovered");
             assert_eq!(gpt.partition_entries.len(), 1);
             assert_eq!(gpt.partition_entries[0].id, Some(0));
@@ -708,7 +724,7 @@ mod gpt_discovery_tests {
         // The public discovery path falls back safely and reports no GPT; it
         // must not panic or attempt the attacker-controlled allocation.
         with_raw_body(&image, |body| {
-            assert!(Partitions::new(body).unwrap().gpt.is_none());
+            assert!(Partitions::inspect(body).is_err());
         });
     }
 
@@ -770,9 +786,7 @@ mod gpt_discovery_tests {
     #[test]
     fn truncated_image_is_rejected_without_panicking() {
         with_raw_body(&[0u8; 100], |body| {
-            let partitions = Partitions::new(body).unwrap();
-            assert!(partitions.mbr.is_none());
-            assert!(partitions.gpt.is_none());
+            assert!(Partitions::inspect(body).is_err());
         });
     }
 

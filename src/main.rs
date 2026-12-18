@@ -45,7 +45,7 @@ fn process_file(
         return Ok(if report.has_issues() { 3 } else { 0 });
     }
     debug!("Discovering partitions.");
-    let partitions = Partitions::new(&mut body)
+    let partitions = Partitions::inspect(&mut body)
         .map_err(|error| format!("could not discover partitions: {error}"))?;
     let output_str = if json {
         serde_json::to_string_pretty(&partitions)
